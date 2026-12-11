@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # AllSee - AllStarLink (ASL) Web Controller Automated Installer
-# Supported OS: Debian 10/11/12, Raspberry Pi OS, HamVOIP, ASL 2.0 / 3.0
+# Supported OS: Debian 10/11/12/13, Raspberry Pi OS, HamVOIP, ASL 2.0 / 3.0
 # Target Directory: /var/www/html/allsee
-# Target URL: http://<your-node-ip>/allsee
+# Target URL: http://<your-node-ip>/allsee/ (or https://<your-node-ip>/allsee/)
 # ==============================================================================
 
 set -e
@@ -54,7 +54,7 @@ else
   PKG_MANAGER="unknown"
 fi
 
-# Install Apache2 and PHP if missing
+# Install Apache2 and PHP if no supported web server is present
 if ! command -v apache2 >/dev/null 2>&1 && ! command -v lighttpd >/dev/null 2>&1 && ! command -v nginx >/dev/null 2>&1; then
   echo -e "${YELLOW}[!] No web server found. Installing Apache2 and PHP...${NC}"
   if [ "$PKG_MANAGER" = "apt" ]; then
@@ -70,7 +70,20 @@ if ! command -v php >/dev/null 2>&1; then
   echo -e "${YELLOW}[!] PHP not detected. Installing PHP...${NC}"
   if [ "$PKG_MANAGER" = "apt" ]; then
     apt-get update -y
-    apt-get install -y php php-curl php-json
+    if command -v apache2 >/dev/null 2>&1; then
+      apt-get install -y php libapache2-mod-php php-curl php-json || apt-get install -y php php-fpm php-curl php-json
+    else
+      apt-get install -y php php-fpm php-curl php-json
+    fi
+  fi
+fi
+
+# If Nginx is active without PHP-FPM, install php-fpm
+if command -v nginx >/dev/null 2>&1 && [ ! -e /run/php ] && [ "$PKG_MANAGER" = "apt" ]; then
+  if ! dpkg -l | grep -q "php.*-fpm"; then
+    echo -e "${YELLOW}[!] Nginx detected without PHP-FPM. Installing php-fpm...${NC}"
+    apt-get update -y
+    apt-get install -y php-fpm php-curl || true
   fi
 fi
 
@@ -147,8 +160,8 @@ fi
 
 echo -e "${GREEN}[✓] Files successfully placed in ${TARGET_DIR}.${NC}"
 
-# 5. Configure Permissions & Sudoers for www-data
-echo -e "\n${CYAN}[5/6] Configuring Asterisk execution permissions for www-data...${NC}"
+# 5. Configure Permissions, Sudoers & Web Server Routing (ASL3 / Apache / Nginx / Lighttpd)
+echo -e "\n${CYAN}[5/6] Configuring permissions and web server routing for /allsee...${NC}"
 
 # Add www-data to asterisk group if group exists
 if getent group asterisk >/dev/null 2>&1; then
@@ -177,14 +190,147 @@ fi
 chown -R www-data:www-data "$TARGET_DIR"
 chmod -R 755 "$TARGET_DIR"
 
-# Restart or reload Apache if present
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl reload apache2 2>/dev/null || systemctl restart apache2 2>/dev/null || true
-  systemctl reload lighttpd 2>/dev/null || true
-  systemctl reload nginx 2>/dev/null || true
+# ------------------------------------------------------------------------------
+# Configure Apache2 (Crucial for ASL3 / asl-web-ui / Allmon3 VirtualHosts!)
+# ------------------------------------------------------------------------------
+if [ -d /etc/apache2 ]; then
+  APACHE_CONF="/etc/apache2/conf-available/allsee.conf"
+  cat << 'EOF' > "$APACHE_CONF"
+# AllSee Web Controller - Alias & Proxy Exception
+Alias /allsee /var/www/html/allsee
+
+<IfModule mod_proxy.c>
+    ProxyPass /allsee !
+</IfModule>
+
+<Directory /var/www/html/allsee>
+    Options -Indexes +FollowSymLinks
+    AllowOverride All
+    Require all granted
+    DirectoryIndex index.html api.php
+</Directory>
+EOF
+
+  if command -v a2enconf >/dev/null 2>&1; then
+    a2enconf allsee >/dev/null 2>&1 || true
+  else
+    ln -sf "$APACHE_CONF" /etc/apache2/conf-enabled/allsee.conf
+  fi
+
+  # Ensure PHP works in Apache (either mod_php or php-fpm)
+  if ! ls /etc/apache2/mods-enabled/php*.load >/dev/null 2>&1; then
+    if ls /etc/apache2/mods-available/php*.load >/dev/null 2>&1 && ! ls /etc/apache2/mods-enabled/mpm_event.load >/dev/null 2>&1; then
+      a2enmod php* >/dev/null 2>&1 || true
+    else
+      a2enmod proxy_fcgi setenvif >/dev/null 2>&1 || true
+      a2enconf php*-fpm >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # Inject Include inside active VirtualHosts (especially port 443 / ASL3 proxy vhosts)
+  # so ProxyPass /allsee ! takes priority before any ProxyPass / rule
+  if [ -d /etc/apache2/sites-enabled ]; then
+    for vhost in /etc/apache2/sites-enabled/*.conf; do
+      [ -f "$vhost" ] || continue
+      if ! grep -q "allsee.conf" "$vhost"; then
+        cp "$vhost" "${vhost}.allsee.bak"
+        awk '
+          /<VirtualHost[[:space:]>]/ {
+            print
+            print "    Include /etc/apache2/conf-available/allsee.conf"
+            next
+          }
+          { print }
+        ' "${vhost}.allsee.bak" > "$vhost"
+        if command -v apache2ctl >/dev/null 2>&1 && ! apache2ctl -t >/dev/null 2>&1; then
+          mv "${vhost}.allsee.bak" "$vhost"
+        else
+          rm -f "${vhost}.allsee.bak"
+        fi
+      fi
+    done
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reload apache2 2>/dev/null || systemctl restart apache2 2>/dev/null || true
+  fi
+  echo -e "${GREEN}[✓] Configured Apache2 routing for /allsee.${NC}"
 fi
 
-# 6. Success Output and IP Detection
+# ------------------------------------------------------------------------------
+# Configure Nginx (If Nginx is used on port 80/443, e.g. ASL3 + Nginx proxy)
+# ------------------------------------------------------------------------------
+if [ -d /etc/nginx ]; then
+  mkdir -p /etc/nginx/snippets
+  PHP_SOCK=$(ls /run/php/php*-fpm.sock 2>/dev/null | head -n 1 || true)
+  if [ -n "$PHP_SOCK" ]; then
+    FASTCGI_PASS="unix:${PHP_SOCK}"
+  else
+    FASTCGI_PASS="127.0.0.1:9000"
+  fi
+
+  cat << EOF > /etc/nginx/snippets/allsee.conf
+# AllSee Web Controller - Nginx Location
+location = /allsee {
+    return 301 /allsee/;
+}
+
+location ^~ /allsee/ {
+    alias /var/www/html/allsee/;
+    index index.html;
+    try_files \$uri \$uri/ /allsee/index.html;
+
+    location ~ \.php\$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME \$request_filename;
+        fastcgi_pass ${FASTCGI_PASS};
+    }
+}
+EOF
+
+  for nconf in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+    [ -f "$nconf" ] || continue
+    if grep -q "server[[:space:]]*{" "$nconf" && ! grep -q "snippets/allsee.conf" "$nconf"; then
+      cp "$nconf" "${nconf}.allsee.bak"
+      awk '
+        /server[[:space:]]*\{/ {
+          print
+          print "    include /etc/nginx/snippets/allsee.conf;"
+          next
+        }
+        { print }
+      ' "${nconf}.allsee.bak" > "$nconf"
+      if command -v nginx >/dev/null 2>&1 && ! nginx -t >/dev/null 2>&1; then
+        mv "${nconf}.allsee.bak" "$nconf"
+      else
+        rm -f "${nconf}.allsee.bak"
+      fi
+    fi
+  done
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+  fi
+  echo -e "${GREEN}[✓] Configured Nginx routing for /allsee.${NC}"
+fi
+
+# ------------------------------------------------------------------------------
+# Configure Lighttpd (If Lighttpd is used)
+# ------------------------------------------------------------------------------
+if [ -d /etc/lighttpd/conf-available ]; then
+  cat << 'EOF' > /etc/lighttpd/conf-available/90-allsee.conf
+alias.url += ( "/allsee" => "/var/www/html/allsee" )
+EOF
+  if command -v lighty-enable-mod >/dev/null 2>&1; then
+    lighty-enable-mod fastcgi fastcgi-php allsee >/dev/null 2>&1 || true
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reload lighttpd 2>/dev/null || systemctl restart lighttpd 2>/dev/null || true
+  fi
+  echo -e "${GREEN}[✓] Configured Lighttpd routing for /allsee.${NC}"
+fi
+
+# 6. Success Output, Live Verification & IP Detection
 echo -e "\n${CYAN}[6/6] Verifying setup and detecting IP addresses...${NC}"
 
 # Detect local IP
@@ -196,12 +342,57 @@ if [ -z "$NODE_IP" ]; then
   NODE_IP="127.0.0.1"
 fi
 
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1/allsee/ 2>/dev/null || echo "000")
+HTTPS_CODE=$(curl -sk -o /dev/null -w "%{http_code}" https://127.0.0.1/allsee/ 2>/dev/null || echo "000")
+
+FALLBACK_URL=""
+if [ "$HTTP_CODE" != "200" ] && [ "$HTTPS_CODE" != "200" ]; then
+  echo -e "${YELLOW}[!] Standard port 80/443 returned HTTP:${HTTP_CODE} / HTTPS:${HTTPS_CODE} for /allsee/.${NC}"
+  echo -e "${YELLOW}[!] Another service may control port 80/443. Enabling dedicated fallback server on port 8088...${NC}"
+
+  if command -v systemctl >/dev/null 2>&1 && command -v php >/dev/null 2>&1; then
+    PHP_BIN=$(command -v php)
+    cat << EOF > /etc/systemd/system/allsee-web.service
+[Unit]
+Description=AllSee Web Controller (Dedicated Port 8088)
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=${TARGET_DIR}
+ExecStart=${PHP_BIN} -S 0.0.0.0:8088 -t ${TARGET_DIR}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now allsee-web.service >/dev/null 2>&1 || true
+    FALLBACK_URL="http://${NODE_IP}:8088"
+    echo -e "${GREEN}[✓] Fallback server started on port 8088.${NC}"
+  fi
+fi
+
 echo -e "\n${GREEN}${BOLD}======================================================${NC}"
 echo -e "${GREEN}${BOLD}       ALLSEE INSTALLATION COMPLETED SUCCESSFULLY!    ${NC}"
 echo -e "${GREEN}${BOLD}======================================================${NC}"
 echo -e "\n${BOLD}You can now access your AllStarLink Web Controller at:${NC}"
-echo -e "  ${CYAN}${BOLD}http://${NODE_IP}/allsee${NC}"
-echo -e "  (or http://<your-node-ip>/allsee)"
+if [ "$HTTPS_CODE" = "200" ]; then
+  echo -e "  ${CYAN}${BOLD}https://${NODE_IP}/allsee/${NC}  (HTTPS Verified ✓)"
+fi
+if [ "$HTTP_CODE" = "200" ]; then
+  echo -e "  ${CYAN}${BOLD}http://${NODE_IP}/allsee/${NC}   (HTTP Verified ✓)"
+fi
+if [ -n "$FALLBACK_URL" ]; then
+  echo -e "  ${CYAN}${BOLD}${FALLBACK_URL}${NC}  (Dedicated Port 8088 ✓)"
+elif [ "$HTTPS_CODE" != "200" ] && [ "$HTTP_CODE" != "200" ]; then
+  echo -e "  ${CYAN}${BOLD}http://${NODE_IP}/allsee/${NC}"
+  echo -e "  (or http://<your-node-ip>/allsee/)"
+fi
+
 echo -e "\n${BOLD}Files Installed:${NC}"
 echo -e "  - Web Interface: ${TARGET_DIR}/index.html"
 echo -e "  - API Backend:   ${TARGET_DIR}/api.php"
