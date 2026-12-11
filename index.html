@@ -856,7 +856,7 @@
       var defaultDesc = 'AllStarLink Node';
       var defaultLoc = 'AllStarLink Network';
 
-      fetch('/api.php?action=node_lookup&node=' + encodeURIComponent(node))
+      fetch('api.php?action=node_lookup&node=' + encodeURIComponent(node))
         .then(function(r) { return r.json(); })
         .then(function(d) {
           favorites.push({
