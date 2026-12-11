@@ -25,10 +25,8 @@
 আপনার AllStarLink সার্ভারের (Raspberry Pi বা Debian) টার্মিনালে নিচের কমান্ডটি রান করুন:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/<YOUR-GITHUB-USERNAME>/allsee/main/install.sh | sudo bash
+curl -sSL https://raw.githubusercontent.com/Joel20-bd/allsee/main/install.sh | sudo bash
 ```
-*(নোট: `<YOUR-GITHUB-USERNAME>`-এর জায়গায় আপনার গিটহাব ইউজারনেম দিন)*
-
 ---
 
 ## 🛠️ ম্যানুয়াল ইনস্টলেশন (Git Clone Method)
@@ -37,7 +35,7 @@ curl -sSL https://raw.githubusercontent.com/<YOUR-GITHUB-USERNAME>/allsee/main/i
 
 ```bash
 # ১. গিটহাব থেকে ক্লোন করুন
-git clone https://github.com/<YOUR-GITHUB-USERNAME>/allsee.git
+git clone https://github.com/Joel20-bd/allsee.git
 
 # ২. ডিরেক্টরিতে প্রবেশ করুন
 cd allsee
@@ -69,7 +67,7 @@ git commit -m "Initial commit of AllSee ASL Web Controller"
 git branch -M main
 
 # আপনার গিটহাব রিপোর লিংক যুক্ত করুন
-git remote add origin https://github.com/<YOUR-GITHUB-USERNAME>/allsee.git
+git remote add origin https://github.com/Joel20-bd/allsee.git
 
 # কোড পুশ করুন
 git push -u origin main
