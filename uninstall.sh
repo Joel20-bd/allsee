@@ -74,7 +74,46 @@ fi
 
 echo -e "\n${CYAN}Removing AllSee files and configurations...${NC}"
 
-# 1. Remove web directories
+# 1. Remove web server configs & fallback service
+if [ -f /etc/systemd/system/allsee-web.service ]; then
+  systemctl disable --now allsee-web.service 2>/dev/null || true
+  rm -f /etc/systemd/system/allsee-web.service
+  systemctl daemon-reload 2>/dev/null || true
+  echo -e "${GREEN}[✓] Removed allsee-web.service.${NC}"
+fi
+
+if [ -d /etc/apache2 ]; then
+  a2disconf allsee >/dev/null 2>&1 || true
+  rm -f /etc/apache2/conf-enabled/allsee.conf /etc/apache2/conf-available/allsee.conf
+  if [ -d /etc/apache2/sites-enabled ]; then
+    for vhost in /etc/apache2/sites-enabled/*.conf; do
+      [ -f "$vhost" ] || continue
+      if grep -q "allsee.conf" "$vhost"; then
+        sed -i '/allsee\.conf/d' "$vhost"
+      fi
+    done
+  fi
+  echo -e "${GREEN}[✓] Cleaned Apache2 configuration.${NC}"
+fi
+
+if [ -d /etc/nginx ]; then
+  for nconf in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+    [ -f "$nconf" ] || continue
+    if grep -q "snippets/allsee.conf" "$nconf"; then
+      sed -i '/snippets\/allsee\.conf/d' "$nconf"
+    fi
+  done
+  rm -f /etc/nginx/snippets/allsee.conf
+  echo -e "${GREEN}[✓] Cleaned Nginx configuration.${NC}"
+fi
+
+if [ -d /etc/lighttpd ]; then
+  lighty-disable-mod allsee >/dev/null 2>&1 || true
+  rm -f /etc/lighttpd/conf-enabled/90-allsee.conf /etc/lighttpd/conf-available/90-allsee.conf
+  echo -e "${GREEN}[✓] Cleaned Lighttpd configuration.${NC}"
+fi
+
+# 2. Remove web directories
 for dir in /var/www/html/allsee /var/www/allsee; do
   if [ -d "$dir" ] || [ -L "$dir" ]; then
     rm -rf "$dir"
@@ -82,7 +121,7 @@ for dir in /var/www/html/allsee /var/www/allsee; do
   fi
 done
 
-# 2. Remove sudoers rule
+# 3. Remove sudoers rule
 for sudo_file in /etc/sudoers.d/allsee /etc/sudoers.d/allsee.tmp; do
   if [ -f "$sudo_file" ]; then
     rm -f "$sudo_file"
@@ -90,7 +129,7 @@ for sudo_file in /etc/sudoers.d/allsee /etc/sudoers.d/allsee.tmp; do
   fi
 done
 
-# 3. Remove command binaries & symlinks
+# 4. Remove command binaries & symlinks
 for bin_file in /usr/local/bin/allsee-uninstall /usr/bin/allsee-uninstall; do
   if [ -f "$bin_file" ] || [ -L "$bin_file" ]; then
     rm -f "$bin_file"
@@ -98,7 +137,7 @@ for bin_file in /usr/local/bin/allsee-uninstall /usr/bin/allsee-uninstall; do
   fi
 done
 
-# 4. Reload web servers gracefully
+# 5. Reload web servers gracefully
 if command -v systemctl >/dev/null 2>&1; then
   systemctl reload apache2 2>/dev/null || true
   systemctl reload lighttpd 2>/dev/null || true
